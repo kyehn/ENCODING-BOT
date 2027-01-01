@@ -1,35 +1,19 @@
-
-
-import os
-import shutil
-import time
-from os import execl as osexecl
-from subprocess import run as srun
-from sys import executable
 from time import time
 
-from psutil import (boot_time, cpu_count, cpu_percent, disk_usage,
-                    net_io_counters, swap_memory, virtual_memory)
+from psutil import boot_time, cpu_count, cpu_percent, disk_usage, net_io_counters, swap_memory, virtual_memory
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-from .. import botStartTime, download_dir, encode_dir
+from .. import botStartTime
 from ..utils.database.access_db import db
 from ..utils.database.add_user import AddUserToDatabase
 from ..utils.display_progress import TimeFormatter, humanbytes
-from ..utils.helper import check_chat, delete_downloads, start_but
-
-SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+from ..utils.helper import check_chat, start_but
 
 
-def uptime():
-    """ returns uptime """
-    return TimeFormatter(time.time() - botStartTime)
-
-
-@Client.on_message(filters.command('start'))
+@Client.on_message(filters.command("start"))
 async def start_message(app, message):
-    c = await check_chat(message, chat='Both')
+    c = await check_chat(message)
     if not c:
         return
     await AddUserToDatabase(app, message)
@@ -37,9 +21,9 @@ async def start_message(app, message):
     await message.reply(text=text, reply_markup=start_but)
 
 
-@Client.on_message(filters.command('help'))
+@Client.on_message(filters.command("help"))
 async def help_message(app, message):
-    c = await check_chat(message, chat='Both')
+    c = await check_chat(message)
     if not c:
         return
     await AddUserToDatabase(app, message)
@@ -53,30 +37,14 @@ async def help_message(app, message):
 - /vset - view settings
 - /reset - reset settings
 - /stats - cpu stats
-
-For Sudo:
-- /exec - Execute Python
-- /sh - Execute Shell
-- /vupload - video upload
-- /dupload - doc upload
-- /gupload - drive upload
-- /update - git pull
-- /restart - restart bot
-- /clean - clean junk
 - /clear - clean queue
-- /logs - view logs
-
-For Owner:
-- /addchat and /addsudo
-- /rmsudo and /rmchat
-
-Supports: <a href='https://t.me/cantarellabots'>click here</a>"""
+"""
     await message.reply(text=msg, disable_web_page_preview=True, reply_markup=start_but)
 
 
-@Client.on_message(filters.command('stats'))
+@Client.on_message(filters.command("stats"))
 async def show_status_count(_, event: Message):
-    c = await check_chat(event, chat='Both')
+    c = await check_chat(event)
     if not c:
         return
     await AddUserToDatabase(_, event)
@@ -87,7 +55,7 @@ async def show_status_count(_, event: Message):
 async def show_status(_):
     currentTime = TimeFormatter(time() - botStartTime)
     osUptime = TimeFormatter(time() - boot_time())
-    total, used, free, disk = disk_usage('/')
+    total, used, free, disk = disk_usage("/")
     total = humanbytes(total)
     used = humanbytes(used)
     free = humanbytes(free)
@@ -120,7 +88,7 @@ async def show_status(_):
 <b>- Total:</b> {t_core}
 <b>- Used:</b> {swap_p}%
 
-<b>RAM:</b> 
+<b>RAM:</b>
 - <b>Total:</b> {mem_t}
 - <b>Free:</b> {mem_a}
 - <b>Used:</b> {mem_u}
@@ -131,7 +99,7 @@ Users: {total_users}"""
 
 async def showw_status(_):
     currentTime = TimeFormatter(time() - botStartTime)
-    total, used, free, disk = disk_usage('/')
+    total, used, free, disk = disk_usage("/")
     total = humanbytes(total)
     used = humanbytes(used)
     free = humanbytes(free)
@@ -148,42 +116,3 @@ CPU: {cpuUsage}%
 
 Users: {total_users}"""
     return text
-
-
-@Client.on_message(filters.command('clean'))
-async def delete_files(_, message):
-    c = await check_chat(message, chat='Sudo')
-    if not c:
-        return
-    delete_downloads()
-    await message.reply_text('Deleted all junk files!')
-
-
-@Client.on_message(filters.command('restart'))
-async def font_message(app, message):
-    c = await check_chat(message, chat='Sudo')
-    if not c:
-        return
-    await AddUserToDatabase(app, message)
-    reply = await message.reply_text('Restarting...')
-    textx = f"Done Restart...✅"
-    await reply.edit_text(textx)
-    try:
-        exit()
-    finally:
-        osexecl(executable, executable, "-m", "VideoEncoder")
-
-
-@Client.on_message(filters.command('update'))
-async def update_message(app, message):
-    c = await check_chat(message, chat='Sudo')
-    if not c:
-        return
-    await AddUserToDatabase(app, message)
-    reply = await message.reply_text('📶 Fetching Update...')
-    textx = f"✅ Bot Updated"
-    await reply.edit_text(textx)
-    try:
-        await app.stop()
-    finally:
-        srun([f"bash run.sh"], shell=True)
