@@ -1,75 +1,126 @@
-
-
+import asyncio
 import os
 import time
 
-from ... import app, download_dir, log
+from ... import active_tasks, app, download_dir, upload_progress
 from ..database.access_db import db
 from ..display_progress import progress_for_pyrogram
 from ..encoding import get_duration, get_thumbnail, get_width_height
+from ..message_meta import _get_forward_source, _get_original_caption, _get_video_name_no_ext
+
+
+def _upload_progress_cb(uid):
+    """Wrap progress_for_pyrogram and mirror the percentage into upload_progress
+    so /status can show the upload phase with real numbers.
+    """
+
+    async def cb(current, total, ud_type, message, start):
+        try:
+            if total:
+                upload_progress[uid] = min(100, current * 100 / total)
+        except Exception:
+            pass
+        await progress_for_pyrogram(current, total, ud_type, message, start)
+
+    return cb
+
+
+def _build_caption(message):
+    """Build the final caption for the encoded video."""
+    parts = []
+
+    orig_caption = _get_original_caption(message)
+    if orig_caption:
+        parts.append(orig_caption)
+
+    video_name = _get_video_name_no_ext(message)
+    if video_name:
+        _, source_link = _get_forward_source(message)
+        if source_link:
+            parts.append(f'\U0001f4f9 <a href="{source_link}">{video_name}</a>')
+        else:
+            parts.append(f"\U0001f4f9 {video_name}")
+
+    return "\n".join(parts) if parts else None
 
 
 async def upload_to_tg(new_file, message, msg):
-    # Variables
     c_time = time.time()
-    filename = os.path.basename(new_file)
-    duration = get_duration(new_file)
+    uid = f"{message.chat.id}_{message.id}"
+    task = active_tasks.get(uid)
+    if task:
+        task["phase"] = "uploading"
 
-    # Thumbnail Logic
+    duration = await asyncio.to_thread(get_duration, new_file) or 0
+
     custom_thumb = await db.get_thumbnail(message.from_user.id)
     if custom_thumb:
-        thumb = await app.download_media(custom_thumb, file_name=os.path.join(download_dir, str(time.time()) + ".jpg"))
+        thumb = await app.download_media(
+            custom_thumb,
+            file_name=os.path.join(download_dir, str(time.time()) + ".jpg"),
+        )
     else:
-        thumb = get_thumbnail(new_file, download_dir, duration / 4)
+        thumb = await asyncio.to_thread(get_thumbnail, new_file, download_dir, duration / 4)
 
-    width, height = get_width_height(new_file)
-    # Handle Upload
+    width, height = await asyncio.to_thread(get_width_height, new_file)
+    width = width or 1280
+    height = height or 720
+
+    caption = _build_caption(message)
+
     if await db.get_upload_as_doc(message.from_user.id) is True:
-        link = await upload_doc(message, msg, c_time, filename, new_file)
+        link = await upload_doc(message, msg, c_time, caption, new_file, uid)
     else:
-        link = await upload_video(message, msg, new_file, filename,
-                                  c_time, thumb, duration, width, height)
+        link = await upload_video(
+            message,
+            msg,
+            new_file,
+            caption,
+            c_time,
+            thumb=thumb,
+            duration=duration,
+            width=width,
+            height=height,
+            uid=uid,
+        )
 
-    # Cleanup custom thumb download if it was used/downloaded
-    if custom_thumb and thumb and os.path.isfile(thumb):
+    if thumb and os.path.isfile(thumb):
+        # Remove both the downloaded custom thumb and the auto-generated
+        # one — otherwise every task leaks a .jpg in download_dir.
         try:
             os.remove(thumb)
         except Exception:
             pass
 
+    upload_progress.pop(uid, None)
     return link
 
 
-async def upload_video(message, msg, new_file, filename, c_time, thumb, duration, width, height):
+async def upload_video(message, msg, new_file, caption, c_time, *, thumb, duration, width, height, uid):
     resp = await message.reply_video(
         new_file,
         supports_streaming=True,
         parse_mode=None,
-        caption=filename,
+        caption=caption,
         thumb=thumb,
         duration=duration,
         width=width,
         height=height,
-        progress=progress_for_pyrogram,
-        progress_args=("Uploading ...", msg, c_time)
+        progress=_upload_progress_cb(uid),
+        progress_args=("Uploading ...", msg, c_time),
     )
     if resp:
-        await app.send_video(log, resp.video.file_id, thumb=thumb,
-                             caption=filename, duration=duration,
-                             width=width, height=height, parse_mode=None)
+        return resp.link
 
-    return resp.link
+    return None
 
 
-async def upload_doc(message, msg, c_time, filename, new_file):
+async def upload_doc(message, msg, c_time, caption, new_file, *, uid):
     resp = await message.reply_document(
         new_file,
-        caption=filename,
-        progress=progress_for_pyrogram,
-        progress_args=("Uploading ...", msg, c_time)
+        caption=caption,
+        progress=_upload_progress_cb(uid),
+        progress_args=("Uploading ...", msg, c_time),
     )
 
-    if resp:
-        await app.send_document(log, resp.document.file_id, caption=filename, parse_mode=None)
-
-    return resp.link
+    return resp.link if resp else None

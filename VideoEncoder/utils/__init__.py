@@ -1,32 +1,10 @@
-
-
-from .lk21_patch import *   # ⭐ MUST BE FIRST LINE ⭐
-
-
-from pyrogram import Client, filters
+# isort: skip_file
 from .. import LOGGER
-from . import (direct_link_generator, display_progress, encoding, helper,
-               settings, tasks)
+from . import direct_link_generator as direct_link_generator
+from . import display_progress as display_progress
+from . import encoding as encoding
+from . import helper as helper
+from . import settings as settings
+from . import tasks as tasks
 
-LOGGER.info('Imported Utils!')
-
-sauce = '''<b>VideoEncoder - a telegram bot for compressing/encoding videos in h264 format.</b>
-Copyright (c) 2021 <a href='https://github.com/CantarellabotsTime/Video-Encoder-Bot'>CantarellabotsTime/Video-Encoder-Bot</a>
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU Affero General Public License as published
-by the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU Affero General Public License for more details.
-You should have received a copy of the GNU Affero General Public License
-along with this program. If not, see .'''
-
-
-@Client.on_message(filters.command('so' 'ur' 'ce'))
-async def g_s(_, message):
-    try:
-        await message.reply(text=sauce, reply_markup=helper.output, disable_web_page_preview=True)
-    except RPCError:
-        pass
+LOGGER.info("Imported Utils!")
