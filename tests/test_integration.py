@@ -311,3 +311,21 @@ class TestRealEncodeE2E:
         assert result is not None, "encode() returned None (encoding failed)"
         assert os.path.isfile(result), f"output not created: {result}"
         assert os.path.getsize(result) > 0, "output is 0 bytes"
+
+    def test_real_encode_drops_undecodable_audio(self, monkeypatch, tmp_path, media):
+        """CI 38357639426: an ``apac`` track made ffmpeg exit 2 with no output.
+
+        encode() must probe the input and drop tracks it cannot decode, so
+        the file still gets a (video-only) output instead of a hard failure.
+        """
+        _patch_db(monkeypatch)
+        out_dir = str(tmp_path / "enc")
+        os.makedirs(out_dir, exist_ok=True)
+        monkeypatch.setattr("VideoEncoder.utils.encoding.encode_dir", out_dir)
+        monkeypatch.setattr("VideoEncoder.utils.encoding.download_dir", str(tmp_path))
+
+        result = asyncio.run(encode(str(media.apac_mov()), _Msg(), _Status()))
+
+        assert result is not None, "encode() returned None (undecodable audio killed the encode)"
+        assert os.path.getsize(result) > 0
+        assert media.count_streams(result, "a") == 0

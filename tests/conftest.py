@@ -107,3 +107,159 @@ class _MockClient:
 sys.modules["pyrogram"].Client = _MockClient
 
 # ── Step 5: Now it's safe to import VideoEncoder modules ──
+
+
+# ── Step 6: ffmpeg-backed media fixtures ───────────────────────────────────
+# Builders for small real containers, shared by the encode tests. Real
+# files (not mocks) matter here: the audio-selection regression only shows
+# up when ffmpeg actually refuses to decode a track.
+
+import itertools
+import shutil
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+_FFMPEG = shutil.which("ffmpeg")
+_FFPROBE = shutil.which("ffprobe")
+
+
+def _ffmpeg_run(*args):
+    subprocess.run([_FFMPEG, "-y", "-loglevel", "error", *args], check=True, capture_output=True, timeout=300)
+
+
+def probe_codecs(path, stream_type="a", select=":0"):
+    """Return the codec names of the selected streams (empty when none)."""
+    out = subprocess.run(
+        [
+            _FFPROBE,
+            "-v",
+            "error",
+            "-select_streams",
+            f"{stream_type}{select}",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    ).stdout.decode()
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def count_streams(path, stream_type="a"):
+    """Return how many streams of the given type the file holds."""
+    out = subprocess.run(
+        [
+            _FFPROBE,
+            "-v",
+            "error",
+            "-select_streams",
+            stream_type,
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    ).stdout.decode()
+    return len([line for line in out.splitlines() if line.strip()])
+
+
+@pytest.fixture(scope="session")
+def media(tmp_path_factory):
+    """Return a factory that builds small media files with real ffmpeg."""
+    if _FFMPEG is None or _FFPROBE is None:
+        pytest.skip("ffmpeg/ffprobe not installed")
+
+    root = tmp_path_factory.mktemp("media")
+    counter = itertools.count()
+
+    def video(seconds=2):
+        path = root / f"v{next(counter)}.mp4"
+        _ffmpeg_run(
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size=320x240:rate=15:duration={seconds}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        )
+        return path
+
+    def audio(codec, seconds=2):
+        path = root / f"a{next(counter)}.{'mov' if codec == 'alac' else 'm4a'}"
+        _ffmpeg_run(
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:duration={seconds}",
+            "-c:a",
+            codec,
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            str(path),
+        )
+        return path
+
+    def mux(parts, name):
+        """Stream-copy the video of the first part plus one audio track per rest."""
+        args = [arg for part in parts for arg in ("-i", str(part))]
+        maps = ["-map", "0:v"]
+        for i in range(1, len(parts)):
+            maps += ["-map", f"{i}:a"]
+        out = root / name
+        _ffmpeg_run(*args, *maps, "-c", "copy", str(out))
+        return out
+
+    def retag_apac(src):
+        """Rewrite ALAC sample descriptions to the ``apac`` fourcc.
+
+        ffmpeg refuses to *write* ``apac`` but happily *reads* the tag and
+        then reports the audio stream with no ``codec_name`` — the exact
+        shape that killed CI run 38357639426.
+        """
+        assert b"alac" in src.read_bytes(), "fixture must contain an ALAC track"
+        dst = src.with_name(f"{src.stem}-apac{src.suffix}")
+        dst.write_bytes(src.read_bytes().replace(b"alac", b"apac"))
+        return dst
+
+    def apac_mov():
+        """Video + one undecodable ``apac`` audio track."""
+        return retag_apac(mux([video(), audio("alac")], f"apac{next(counter)}.mov"))
+
+    def mixed_mov():
+        """Video + decodable AAC (index 1) + undecodable ``apac`` (index 2)."""
+        return retag_apac(mux([video(), audio("aac"), audio("alac")], f"mixed{next(counter)}.mov"))
+
+    def normal_mp4():
+        """Video + one decodable AAC track."""
+        return mux([video(), audio("aac")], f"normal{next(counter)}.mp4")
+
+    return SimpleNamespace(
+        video=video,
+        audio=audio,
+        mux=mux,
+        retag_apac=retag_apac,
+        apac_mov=apac_mov,
+        mixed_mov=mixed_mov,
+        normal_mp4=normal_mp4,
+        probe_codecs=probe_codecs,
+        count_streams=count_streams,
+    )

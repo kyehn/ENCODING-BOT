@@ -119,7 +119,7 @@ def _default_encode_args(src, output):
         "-sws_flags",
         "lanczos",
         "-vf",
-        "scale=if(gt(iw\\,ih)\\,-2\\,min(iw\\,480)):if(gt(iw\\,ih)\\,min(ih\\,480)\\,-2):force_original_aspect_ratio=1,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "scale=if(gt(iw\\,ih)\\,-2\\,min(iw\\,480)):if(gt(iw\\,ih)\\,min(ih\\,480)\\,-2):force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-c:a",
         "libopus",
         "-vbr",

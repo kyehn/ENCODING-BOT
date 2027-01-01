@@ -20,12 +20,48 @@ _total_ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") if hasattr
 _ram_gb = max(2, _total_ram / (1024**3))
 SAFE_THREADS = max(1, min(CPU_COUNT - 1 if CPU_COUNT > 1 else 1, int(_ram_gb / 0.5)))
 ENCODING_TIMEOUT = 3600
+# Telegram throttles msg.edit (messages.EditMessage flood control). Editing
+# the progress line every polling cycle exhausts the quota and pyrogram then
+# sleeps 30s at a time, so edits are spaced out and de-duplicated.
+PROGRESS_EDIT_INTERVAL = 5.0
 # Cap concurrent ffmpeg encodes so N users can't exhaust CPU/RAM.
 # One active encode per ~2 cores keeps the bot responsive.
 ENCODE_CONCURRENCY = max(1, min(SAFE_THREADS, 2))
 # Registered live ffmpeg processes (task_uid -> process) so cancel can
 # actually kill the right encode without touching other users' jobs
 active_ffmpeg_procs: dict[str, asyncio.subprocess.Process] = {}
+
+
+def is_media_file_valid(filepath: str) -> bool:
+    """Return True only if ffprobe can read a real container from the file.
+
+    Guards against truncated downloads: a half-written MP4 (missing moov
+    atom) passes size checks but fails the probe, so we fail early instead
+    of letting ffmpeg churn and produce a 0-byte output.
+    """
+    try:
+        subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=format_name",
+                "-of",
+                "default=nokey=1:noprint_wrappers=1",
+                filepath,
+            ],
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        # ffprobe exit 0 => a real container was read (video or audio-only).
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        # Non-zero exit means ffprobe could not parse a container (e.g.
+        # "moov atom not found"). Timeouts/missing binaries also count as
+        # unreadable — fail safe rather than queueing a doomed encode.
+        return False
 
 
 def get_codec(filepath, channel="v:0"):
@@ -62,6 +98,35 @@ def get_media_streams(filepath):
     except Exception as e:
         LOGGER.error(f"Failed to get media streams: {e}")
         return []
+
+
+# ffprobe reports the codec of a track it cannot decode under one of these
+# names, depending on the ffmpeg build and the requested output: QuickTime's
+# "apac" ALAC tag has no ``codec_name`` in the full ``-show_streams`` JSON,
+# and comes back as "unknown" ("none" on older builds) when only that entry
+# is requested. Mapping such a track into ffmpeg's filtergraph aborts the
+# whole encode with "Decoding requested, but no decoder found for: none" ->
+# "Error opening output files: Invalid argument", so it is dropped instead.
+UNDECODABLE_AUDIO_CODECS = {"", "unknown", "none", "bin_data", "data", "null"}
+
+
+def get_decodable_audio_indices(filepath) -> list[int]:
+    """Absolute input indices of the audio streams ffmpeg can actually decode.
+
+    Returns [] when nothing is decodable (including when probing fails), so
+    the caller emits a video-only encode rather than one that dies on the
+    first audio track.
+    """
+    indices = []
+    for stream in get_media_streams(filepath):
+        if stream.get("codec_type") != "audio":
+            continue
+        codec = str(stream.get("codec_name") or "").strip().lower()
+        if codec in UNDECODABLE_AUDIO_CODECS:
+            LOGGER.warning(f"Skipping undecodable audio stream {stream.get('index')} (codec={codec!r}) in {filepath}")
+            continue
+        indices.append(int(stream["index"]))
+    return indices
 
 
 async def extract_subs(filepath, msg):
@@ -149,10 +214,10 @@ async def extract_subs(filepath, msg):
 _X264_TUNES = {"film", "animation", "grain", "fastdecode", "zerolatency", "stillimage", "psnr", "ssim"}
 _PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"}
 _SCALE_FILTERS = {
-    "1080": r"-vf scale=if(gt(iw\,ih)\,-2\,min(iw\,1080)):if(gt(iw\,ih)\,min(ih\,1080)\,-2):force_original_aspect_ratio=1,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-    "720": r"-vf scale=if(gt(iw\,ih)\,-2\,min(iw\,720)):if(gt(iw\,ih)\,min(ih\,720)\,-2):force_original_aspect_ratio=1,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-    "576": r"-vf scale=if(gt(iw\,ih)\,-2\,min(iw\,576)):if(gt(iw\,ih)\,min(ih\,576)\,-2):force_original_aspect_ratio=1,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-    "480": r"-vf scale=if(gt(iw\,ih)\,-2\,min(iw\,480)):if(gt(iw\,ih)\,min(ih\,480)\,-2):force_original_aspect_ratio=1,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+    "1080": r"-vf scale=if(gt(iw\,ih)\,-2\,min(iw\,1080)):if(gt(iw\,ih)\,min(ih\,1080)\,-2):force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+    "720": r"-vf scale=if(gt(iw\,ih)\,-2\,min(iw\,720)):if(gt(iw\,ih)\,min(ih\,720)\,-2):force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+    "576": r"-vf scale=if(gt(iw\,ih)\,-2\,min(iw\,576)):if(gt(iw\,ih)\,min(ih\,576)\,-2):force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+    "480": r"-vf scale=if(gt(iw\,ih)\,-2\,min(iw\,480)):if(gt(iw\,ih)\,min(ih\,480)\,-2):force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
 }
 _AUDIO_CODECS = {
     "dd": "ac3",
@@ -270,10 +335,29 @@ Dialogue: 0,0:00:00.00,9:59:59.99,MotionStyle,,0,0,0,Banner;10;0;50,{motion_text
     return watermark
 
 
-def _audio_opts(*, audio_present, a, sample, bitrate, audio_map, channels_setting):
-    """Build audio codec/map/channel options."""
+def _audio_opts(*, audio_present, a, sample, bitrate, audio_map, channels_setting, audio_indices=None):
+    """Build audio codec/map/channel options.
+
+    ``audio_indices`` lists the input audio streams ffmpeg can decode (see
+    :func:`get_decodable_audio_indices`). Passing ``None`` keeps the blanket
+    ``-map 0:a?`` behaviour for callers that have no probe result.
+    """
     if not audio_present:
         return "", ""
+
+    if audio_indices is None:
+        map_indices = None
+    else:
+        map_indices = list(audio_indices)
+        if not map_indices:
+            return "", ""
+        if audio_map:
+            kept = [idx for idx in audio_map if idx in map_indices]
+            if kept:
+                map_indices = kept
+            else:
+                LOGGER.warning(f"No requested audio track is decodable; using all decodable tracks {map_indices}")
+
     bitrate_opt = _BITRATES.get(bitrate, "")
     codec = _AUDIO_CODECS.get(a)
     if codec is None:
@@ -282,13 +366,18 @@ def _audio_opts(*, audio_present, a, sample, bitrate, audio_map, channels_settin
         audio_opts = f"-c:a {codec} -vbr on {sample} {bitrate_opt}"
     else:
         audio_opts = f"-c:a {codec} {sample} {bitrate_opt}"
-    if audio_map:
-        map_opts = "".join(f" -map 0:{idx}" for idx in audio_map)
-        audio_opts = f"{audio_opts} {map_opts} -disposition:a:0 default"
-    else:
+    if map_indices is None:
         audio_opts += " -map 0:a?"
+    else:
+        audio_opts += "".join(f" -map 0:{idx}" for idx in map_indices)
+    if audio_map:
+        audio_opts = f"{audio_opts} -disposition:a:0 default"
     if "-c:a copy" in audio_opts:
         return audio_opts, ""
+    # Sources with non-monotonic timestamps make libopus abort with
+    # "Queue input is backward in time"; async resampling rewrites the PTS
+    # sequence so the encoder gets a strictly increasing one.
+    audio_opts += " -af aresample=async=1:first_pts=0"
     return audio_opts, _CHANNELS.get(channels_setting, "")
 
 
@@ -437,14 +526,15 @@ async def encode(filepath, message, msg, audio_map=None):
         motion_opacity=motion_opacity,
     )
 
-    a_i = await asyncio.to_thread(get_codec, filepath, "a:0")
+    audio_indices = await asyncio.to_thread(get_decodable_audio_indices, filepath)
     audio_opts, channels = _audio_opts(
-        audio_present=a_i != [],
+        audio_present=bool(audio_indices),
         a=audio,
         sample=sample,
         bitrate=bit,
         audio_map=audio_map,
         channels_setting=channels_setting,
+        audio_indices=audio_indices,
     )
 
     metadata = (
@@ -499,11 +589,25 @@ async def encode(filepath, message, msg, audio_map=None):
         e_response = stderr.decode(errors="replace").strip()
         t_response = stdout.decode(errors="replace").strip()
         if e_response:
-            LOGGER.error(f"FFmpeg stderr: {e_response[:1000]}")
+            # x265/libav write their [info] banner to stderr even on success,
+            # so logging every stderr byte as ERROR buried the two real
+            # failures under nine lines of encoder noise. A non-zero exit is
+            # the error signal, and then the tail carries the actionable
+            # "Error opening output files" line.
+            if proc.returncode:
+                LOGGER.error(f"FFmpeg failed (rc={proc.returncode}): {e_response[-1500:]}")
+            else:
+                LOGGER.info(f"FFmpeg stderr: {e_response[:500]}")
         if t_response:
             LOGGER.info(f"FFmpeg stdout: {t_response[:500]}")
         if os.path.isfile(progress):
             os.remove(progress)
+
+        if proc.returncode:
+            LOGGER.error(f"Encoding failed: ffmpeg exited with {proc.returncode}")
+            if os.path.isfile(output_filepath):
+                os.remove(output_filepath)
+            return None
 
         if not os.path.isfile(output_filepath) or os.path.getsize(output_filepath) == 0:
             LOGGER.error(f"Encoding failed: {output_filepath} not created or is 0 bytes.")
@@ -651,6 +755,8 @@ async def handle_progress(proc, msg, message, filepath):
     }
     last_frame = 0
     stalled_cycles = 0
+    last_edit = 0.0
+    last_pct = -1
     while proc.returncode is None:
         await asyncio.sleep(3)
 
@@ -715,6 +821,15 @@ async def handle_progress(proc, msg, message, filepath):
             "eta": eta,
         }
 
+        # Telegram rate-limits edits (messages.EditMessage flood control):
+        # one every 3s trips it and pyrogram then stalls 30s at a time.
+        # Throttle to one edit per PROGRESS_EDIT_INTERVAL and skip no-ops.
+        now = time.time()
+        if pct == last_pct or now - last_edit < PROGRESS_EDIT_INTERVAL:
+            continue
+
+        last_edit = now
+        last_pct = pct
         stats = (
             f"<b>Encoding Video:</b> {pct}%\n"
             f"{progress_bar}\n"

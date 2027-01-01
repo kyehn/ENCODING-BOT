@@ -8,10 +8,10 @@ from urllib.parse import urlparse
 import httpx
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from .. import allow_others, encode_dir, owner
+from .. import LOGGER, allow_others, encode_dir, owner
 from .database.access_db import db
 from .display_progress import clear_url_progress, progress_for_url
-from .encoding import encode, extract_subs
+from .encoding import encode, extract_subs, is_media_file_valid
 from .extract import extract_archive
 from .uploads import upload_worker
 
@@ -41,6 +41,10 @@ async def check_chat(message, *, owner_only=False):
 
 
 MAX_DOWNLOAD_BYTES = 4 * 1024**3  # 4 GiB hard cap per URL download
+
+# Shown to the user when a downloaded file fails the pre-encode media probe
+# (e.g. truncated Telegram download missing the moov atom).
+CORRUPT_FILE_MESSAGE = "⚠️ Downloaded file is corrupted/incomplete — encoding skipped."
 
 
 class _PinnedIPTransport(httpx.AsyncHTTPTransport):
@@ -139,6 +143,21 @@ async def handle_url(url, filepath, msg):
 
 
 async def handle_encode(filepath, message, msg, audio_map=None):
+    # Reject truncated/corrupted downloads before spending CPU on ffmpeg:
+    # a half-written file (e.g. Telegram download interrupted mid-transfer)
+    # probes fine by size but has no readable container (missing moov atom),
+    # and would otherwise produce a 0-byte output and a confusing failure.
+    if not await asyncio.to_thread(is_media_file_valid, filepath):
+        LOGGER.error(f"Invalid media file, skipping encode: {filepath}")
+        try:
+            os.remove(filepath)
+        except OSError:
+            pass
+        try:
+            await msg.edit(CORRUPT_FILE_MESSAGE)
+        except Exception:
+            pass
+        return None
     if await db.get_hardsub(message.from_user.id):
         subs = await extract_subs(filepath, msg)
         if not subs:
