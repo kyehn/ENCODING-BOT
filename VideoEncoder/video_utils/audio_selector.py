@@ -1,15 +1,16 @@
-import asyncio
+import html
 from asyncio import Event, wait_for
 from time import time
 
 from pyrogram.types import CallbackQuery
 
+from .. import LOGGER
 from ..utils.button_maker import ButtonMaker
 from ..utils.display_progress import TimeFormatter
-from .. import LOGGER
 
 # Global registry for active sessions
 sessions = {}
+
 
 class AudioSelect:
     def __init__(self, client, message):
@@ -26,14 +27,10 @@ class AudioSelect:
     async def get_buttons(self, streams):
         self.streams = streams
         for stream in self.streams:
-            if stream.get('codec_type') == 'audio':
-                index = stream.get('index')
-                tags = stream.get('tags', {})
-                self.aud_streams[index] = {
-                    'map': index,
-                    'title': tags.get('title'),
-                    'lang': tags.get('language')
-                }
+            if stream.get("codec_type") == "audio":
+                index = stream.get("index")
+                tags = stream.get("tags", {})
+                self.aud_streams[index] = {"map": index, "title": tags.get("title"), "lang": tags.get("language")}
 
         if not self.aud_streams or len(self.aud_streams) < 2:
             LOGGER.info("AudioSelect: Not enough audio streams")
@@ -51,17 +48,20 @@ class AudioSelect:
             await wait_for(self.event.wait(), timeout=180)
             LOGGER.info("AudioSelect: Event set or timeout reached")
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             LOGGER.warning("AudioSelect: Timeout")
             self._is_cancelled = True
         finally:
-            if user_id in sessions:
+            # Only remove the session if it is still ours — a concurrent
+            # /af for the same user overwrites sessions[user_id], and the
+            # stale session must not delete the new one's entry.
+            if sessions.get(user_id) is self:
                 del sessions[user_id]
                 LOGGER.info(f"AudioSelect: Unregistered session for user {user_id}")
 
         if self._is_cancelled:
             if self._reply:
-                await self._reply.edit('Task has been cancelled!')
+                await self._reply.edit("Task has been cancelled!")
             return -1, -1
 
         if self._reply:
@@ -69,7 +69,7 @@ class AudioSelect:
         if self.stream_view_msg:
             await self.stream_view_msg.delete()
 
-        maps = [i['map'] for i in self.aud_streams.values()]
+        maps = [i["map"] for i in self.aud_streams.values()]
         LOGGER.info(f"AudioSelect: Returning maps {maps}")
         return maps, self.aud_streams
 
@@ -77,12 +77,13 @@ class AudioSelect:
         buttons = ButtonMaker()
         text = f"<b>CHOOSE AUDIO STREAM TO SWAP</b>\n\n<b>Audio Streams: {len(self.aud_streams)}</b>"
         for index, stream in self.aud_streams.items():
-            buttons.button_data(f"{stream['lang'] or 'und'} | {stream['title'] or 'No Title'}", f"audiosel none {index}")
+            label = f"{html.escape(stream['lang'] or 'und')} | {html.escape(stream['title'] or 'No Title')}"
+            buttons.button_data(label, f"audiosel none {index}")
             buttons.button_data("▲", f"audiosel up {index}")
             buttons.button_data("⇅", f"audiosel swap {index}")
             buttons.button_data("▼", f"audiosel down {index}")
-        buttons.button_data('Done', 'audiosel done', 'footer')
-        buttons.button_data('Cancel', 'audiosel cancel', 'footer')
+        buttons.button_data("Done", "audiosel done", "footer")
+        buttons.button_data("Cancel", "audiosel cancel", "footer")
 
         if not self._reply:
             self._reply = await self.message.reply(text, reply_markup=buttons.build_menu(4))
@@ -91,31 +92,31 @@ class AudioSelect:
         await self._create_streams_view()
 
     async def _create_streams_view(self):
-        text = f"<b>STREAMS ORDER</b>"
+        text = "<b>STREAMS ORDER</b>"
         for index, stream in self.aud_streams.items():
-            text += f"\n{stream['lang'] or 'und'} | {stream['title'] or 'No Title'}"
-        text += f'\n\nTime Out: {TimeFormatter(180 - (time()-self._time))}'
+            text += f"\n{html.escape(stream['lang'] or 'und')} | {html.escape(stream['title'] or 'No Title')}"
+        text += f"\n\nTime Out: {TimeFormatter(180 - (time() - self._time))}"
 
         if self.stream_view_msg and self.stream_view_msg.text != text:
             await self.stream_view_msg.edit(text)
         elif not self.stream_view_msg:
-             self.stream_view_msg = await self.message.reply(text)
+            self.stream_view_msg = await self.message.reply(text)
 
     async def resolve_callback(self, query: CallbackQuery):
         LOGGER.info(f"AudioSelect: Received callback {query.data}")
         data = query.data.split()
         cmd = data[1]
 
-        if cmd == 'cancel':
+        if cmd == "cancel":
             self._is_cancelled = True
             self.event.set()
             await query.answer()
             return
-        elif cmd == 'done':
+        if cmd == "done":
             self.event.set()
             await query.answer()
             return
-        elif cmd == 'none':
+        if cmd == "none":
             await query.answer("This is just a label")
             return
 
@@ -136,18 +137,18 @@ class AudioSelect:
         pos = aud_list.index(target_idx)
         LOGGER.info(f"AudioSelect: Processing {cmd} for index {target_idx} at pos {pos}")
 
-        if cmd == 'swap':
+        if cmd == "swap":
             if pos != 0:
                 # Swap with previous
                 temp = aud_list[pos]
-                aud_list[pos] = aud_list[pos-1]
-                aud_list[pos-1] = temp
-        elif cmd == 'up':
+                aud_list[pos] = aud_list[pos - 1]
+                aud_list[pos - 1] = temp
+        elif cmd == "up":
             if pos != 0:
-                aud_list.insert(pos-1, aud_list.pop(pos))
-        elif cmd == 'down':
-            if pos != len(aud_list)-1:
-                aud_list.insert(pos+1, aud_list.pop(pos))
+                aud_list.insert(pos - 1, aud_list.pop(pos))
+        elif cmd == "down":
+            if pos != len(aud_list) - 1:
+                aud_list.insert(pos + 1, aud_list.pop(pos))
 
         # Reconstruct dict in new order
         new_aud_streams = {}
