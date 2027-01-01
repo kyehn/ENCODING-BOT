@@ -1,0 +1,170 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-encoder-bot"
+version = "0.1.0"
+description = "A powerful Telegram bot for compressing, encoding, and manipulating video files."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # Core
+    "pyrofork",
+    # MTProto crypto C extension (TgCrypto missing => ~5-10x slower)
+    "TgCrypto>=1.2.5",
+    "python-dotenv",
+    "beautifulsoup4>=4.12.0",
+    # HTTP (direct link resolution + streaming downloads)
+    "httpx",
+    # Database
+    "aiosqlite>=0.20.0",
+    # System stats
+    "psutil",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "ruff",
+]
+
+[tool.setuptools.packages.find]
+include = ["VideoEncoder*"]
+
+[tool.setuptools.package-data]
+"VideoEncoder.utils.extras" = ["*.ttf", "*.ass"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = "test_*.py"
+python_classes = "Test*"
+python_functions = "test_*"
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W", "I", "N", "UP", "B", "A", "C4", "SIM", "TCH", "RUF",
+    "S", "BLE", "FBT", "COM", "DTZ", "ERA", "PD", "PGH", "PLC", "PLE",
+    "PLR", "PLW", "PT", "RSE", "RET", "SLF", "SLOT", "TID", "TRY", "ARG",
+    "PTH", "TD", "Q", "ANN", "D", "PERF", "FURB", "LOG", "FA",
+    "ISC", "ICN", "PIE", "PYI", "RUF", "UP", "YTT",
+]
+ignore = [
+    "S603",    # subprocess call - check for execution of untrusted input (intentional)
+    "S607",    # starting a process with a partial executable path (intentional)
+    "S604",    # Function call with shell=True (intentional)
+    "S602",    # subprocess-popen-with-shell-equals-true (intentional)
+    "S605",    # start-process-with-a-shell (intentional)
+    "S606",    # start-process-with-no-shell (intentional)
+    "S101",    # assert (used for internal checks)
+    "S110",    # try-except-pass (acceptable for graceful degradation)
+    "B008",    # function call in default argument (pyrogram decorators)
+    "D100",    # missing docstring in public module
+    "D101",    # missing docstring in public class
+    "D102",    # undocumented public method
+    "D103",    # undocumented public function
+    "D104",    # missing docstring in public package
+    "D105",    # missing docstring in magic method
+    "D107",    # undocumented public init
+    "D203",    # one-blank-line-before-class (conflicts with D211)
+    "D213",    # multi-line-summary-second-line (conflicts with D212)
+    "ANN",     # type annotations - too strict for Telegram bot codebase
+    "N802",    # invalid-function-name (pyrogram conventions)
+    "N803",    # invalid-argument-name (pyrogram conventions)
+    "N806",    # non-lowercase-variable-in-function (pyrogram conventions)
+    "N816",    # mixed-case-variable-in-global-scope
+    "N818",    # error-suffix-on-exception-name
+    "PLR0913", # too many arguments - pyrogram handlers need many params
+    "PLR0912", # too many branches
+    "PLR0915", # too many statements
+    "PLR2004", # magic value comparison - too strict for encoding params
+    "PLR1722", # sys-exit-alias
+    "PLW0603", # global-statement
+    "PLW1510", # subprocess-run-without-check
+    "TRY002",  # raise-vanilla-class
+    "TRY003",  # long exception message - acceptable in bot
+    "TRY300",  # try-consider-else
+    "TRY301",  # raise-within-try
+    "TRY400",  # error-instead-of-exception
+    "TRY401",  # verbose-log-message
+    "A002",    # builtin-argument-shadowing (pyrogram uses 'type', 'format')
+    "A004",    # builtin-import-shadowing
+    "BLE001",  # blind-except - acceptable for bot error handling
+    "COM812",  # missing trailing comma - conflicts with formatter
+    "ISC001",  # single line implicit string concat - conflicts with formatter
+    "FBT003",  # boolean-positional-value-in-call
+    "FBT001",  # boolean-type-hint-positional-argument
+    "PTH",     # pathlib vs os.path - too strict for existing codebase
+    "SLF001",  # private-member-access (internal utils)
+    "SIM108",  # if-else-block-instead-of-if-exp (readability)
+    "SIM105",  # suppressible-exception
+    "SIM115",  # open-file-with-context-handler
+    "SIM201",  # negate-equal-op
+    "SIM210",  # if-expr-with-true-false
+    "D205",    # missing-blank-line-after-summary
+    "D400",    # missing-trailing-period
+    "D415",    # missing-terminal-punctuation
+    "D417",    # undocumented-param
+    "ERA001",  # commented-out-code (useful for bot config)
+    "DTZ003",  # call-datetime-utcnow (timestamp comparison)
+    "DTZ011",  # call-date-today
+    "RUF012",  # mutable-class-default (pyrogram types)
+    "RUF013",  # implicit-optional
+    "RUF059",  # unused-unpacked-variable
+    "S301",    # suspicious-pickle-usage (DB serialization)
+    "S311",    # suspicious-non-cryptographic-random-usage
+    "S324",    # hashlib-insecure-hash-function (file_id hashing)
+    "S104",    # hardcoded-bind-all-interfaces (bot needs 0.0.0.0)
+    "PLC0207", # missing-maxsplit-arg
+    "PLC0415", # import-outside-top-level (lazy imports needed)
+    "RET504",  # unnecessary-assign (readability)
+    "N999",    # invalid-module-name (pyrogram conventions)
+    "UP007",   # non-pep604-annotation-union
+    "UP030",   # format-literals
+    "C401",    # unnecessary-generator-set
+    "C408",    # unnecessary-collection-call
+    "PIE790",  # unnecessary-placeholder
+    "Q002",    # bad-quotes-docstring
+    "RUF046",  # unnecessary-cast-to-int
+    "FURB116", # f-string-number-format
+    "LOG015",  # root-logger-call
+    "ARG001",  # unused-function-argument (pyrogram callbacks)
+    "ARG002",  # unused-method-argument
+    "TID252",  # relative-imports (codebase convention)
+    "RUF001",  # ambiguous-unicode-character-string (unicode symbols in settings)
+    "E501",    # line-too-long (long strings/captions)
+    "E402",    # module-import-not-at-top (utils/__init__ ordering)
+    "PLR0911", # too-many-return-statements
+    "PERF102", # incorrect-dict-iterator (readability)
+    "B007",    # unused-loop-control-variable
+    "PLR1714", # repeated-equality-comparison
+    "SIM102",  # collapsible-if
+    "TRY004",  # type-check-without-type-error
+    "A001",    # builtin-variable-shadowing
+]
+
+[tool.ruff.lint.per-file-ignores]
+"VideoEncoder/plugins/start.py" = ["D", "ANN"]          # pyrogram handlers
+"VideoEncoder/plugins/settings.py" = ["D", "ANN"]
+"VideoEncoder/plugins/encode.py" = ["D", "ANN"]
+"VideoEncoder/plugins/callbacks_.py" = ["D", "ANN"]
+"VideoEncoder/plugins/queue.py" = ["D", "ANN"]
+"VideoEncoder/plugins/thumbnail.py" = ["D", "ANN"]
+"VideoEncoder/plugins/status.py" = ["D", "ANN"]
+"VideoEncoder/utils/encoding.py" = ["D", "ANN", "PLR0912"]
+"VideoEncoder/utils/tasks.py" = ["D", "ANN"]
+"VideoEncoder/utils/helper.py" = ["D", "ANN", "PLR0912"]
+"VideoEncoder/utils/display_progress.py" = ["D", "ANN"]
+"VideoEncoder/utils/direct_link_generator.py" = ["D", "ANN", "E501", "C901", "N", "UP", "B", "A", "C4", "SIM", "RUF", "S", "BLE", "FBT", "COM", "DTZ", "ERA", "PD", "PGH", "PLC", "PLE", "PLR", "PLW", "PT", "RSE", "RET", "SLF", "SLOT", "TID", "TRY", "ARG", "PTH", "TD", "Q", "PERF", "FURB", "LOG", "FA", "ISC", "ICN", "PIE", "PYI", "YTT"]
+"tests/*" = ["S108", "ARG005", "ARG004"]  # test infra: /tmp paths, unused args in mocks
+
+[tool.ruff.lint.mccabe]
+max-complexity = 25
+
+[tool.ruff.lint.flake8-builtins]
+builtins-allowed-modules = ["id", "type", "format", "input", "map", "filter"]
