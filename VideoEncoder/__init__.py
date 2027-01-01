@@ -1,47 +1,53 @@
-
-from os import getenv
 import logging
 import os
+import tempfile
 import time
-from io import BytesIO, StringIO
 from logging.handlers import RotatingFileHandler
+from os import getenv
 
 from dotenv import load_dotenv
 from pyrogram import Client
 
 botStartTime = time.time()
 
-if os.path.exists('config.env'):
-    load_dotenv('config.env')
+load_dotenv()
 
-# Variables
+# Variables with safe defaults
 
-api_id = int(getenv("API_ID"))
+api_id_str = getenv("API_ID")
+api_id = int(api_id_str) if api_id_str else 0
+
 api_hash = getenv("API_HASH")
 bot_token = getenv("BOT_TOKEN")
 
-database = getenv("MONGO_URI")
-session = getenv("SESSION_NAME")
+database = getenv("DATABASE_PATH", "bot.db")
 
-drive_dir = getenv("DRIVE_DIR")
-index = getenv("INDEX_URL")
+# Temporary working directories (system temp, created on start)
+download_dir = os.path.join(tempfile.gettempdir(), "ENCODING-BOT", "downloads")
+encode_dir = os.path.join(tempfile.gettempdir(), "ENCODING-BOT", "encodes")
 
-download_dir = getenv("DOWNLOAD_DIR")
-encode_dir = getenv("ENCODE_DIR")
+# Stall timeout (seconds) and download retries — best settings, not configurable
+stall_timeout = 60
+download_retries = 1
 
-owner = list(set(int(x) for x in getenv("OWNER_ID").split()))
-sudo_users = list(set(int(x) for x in getenv("SUDO_USERS").split()))
-everyone = list(set(int(x) for x in getenv("EVERYONE_CHATS").split()))
-all = everyone + sudo_users + owner
+owner_str = getenv("OWNER_ID")
+owner = list(set(int(x) for x in owner_str.split())) if owner_str else []
 
-try:
-    log = int(getenv("LOG_CHANNEL"))
-except:
-    log = owner
-    print('Fill log or give user/channel/group id atleast!')
-
+# Allow non-owner users to use the bot (default: false — owner only)
+allow_others = getenv("ALLOW_OTHERS", "false").strip().lower() in ("1", "true", "yes", "on")
 
 data = []
+# Max pending jobs in the queue before new ones are rejected
+MAX_QUEUE = 50
+pending_quality_videos = {}
+download_progress = {}
+encode_progress = {}
+upload_progress = {}
+# Live task registry: uid -> metadata, kept across download → encode → upload
+# so /status can show a task even after it leaves the queue (data).
+active_tasks = {}
+downloading = False
+encoding = False
 
 PROGRESS = """
 • {0} of {1}
@@ -57,33 +63,23 @@ video_mimetype = [
     "video/3gpp",
     "video/quicktime",
     "video/x-msvideo",
-    "video/x-ms-wmv",
+    "video/x-wmv",
     "video/x-matroska",
     "video/webm",
     "video/x-m4v",
     "video/quicktime",
-    "video/mpeg"
+    "video/mpeg",
 ]
 
-def memory_file(name=None, contents=None, *, bytes=True):
-    if isinstance(contents, str) and bytes:
-        contents = contents.encode()
-    file = BytesIO() if bytes else StringIO()
-    if name:
-        file.name = name
-    if contents:
-        file.write(contents)
-        file.seek(0)
-    return file
 
 # Check Folder
 if not os.path.isdir(download_dir):
-    os.makedirs(download_dir)
+    os.makedirs(download_dir, mode=0o700)
 if not os.path.isdir(encode_dir):
-    os.makedirs(encode_dir)
+    os.makedirs(encode_dir, mode=0o700)
 
-if not os.path.isdir('VideoEncoder/utils/extras'):
-    os.makedirs('VideoEncoder/utils/extras')
+if not os.path.isdir("VideoEncoder/utils/extras"):
+    os.makedirs("VideoEncoder/utils/extras")
 
 # the logging things
 logging.basicConfig(
@@ -91,18 +87,13 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     datefmt="%d-%b-%y %H:%M:%S",
     handlers=[
-        RotatingFileHandler(
-            'VideoEncoder/utils/extras/logs.txt',
-            backupCount=20,
-            encoding='utf-8'
-        ),
-        logging.StreamHandler()
-    ]
+        RotatingFileHandler("VideoEncoder/utils/extras/logs.txt", backupCount=20, encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
 )
 
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
 logging.getLogger("urllib3").setLevel(logging.WARNING)
-logging.getLogger("pymongo").setLevel(logging.WARNING)
 LOGGER = logging.getLogger(__name__)
 
 # Client
@@ -111,8 +102,9 @@ app = Client(
     bot_token=bot_token,
     api_id=api_id,
     api_hash=api_hash,
-    plugins={'root': os.path.join(__package__, 'plugins')},
+    plugins={"root": os.path.join(__package__, "plugins")},
     sleep_threshold=30,
     max_concurrent_transmissions=16,
     workers=32,
-    ipv6=False)
+    ipv6=False,
+)
