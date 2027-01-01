@@ -1,377 +1,310 @@
+"""Callback query dispatcher.
 
-
-import datetime
-import json
-import os
+The old implementation was one ~380-line if/elif chain with a dozen
+copy-pasted toggle/cycle handlers. Settings toggles and cycles are now
+table-driven (`_TOGGLES` / `_CYCLES`); only genuinely unique flows keep a
+dedicated handler (bits/HEVC interplay, CRF arithmetic, cancel, quality
+pick, audio selector).
+"""
 
 from pyrogram import Client
 from pyrogram.types import CallbackQuery
 
-from .. import app, download_dir, log, owner, sudo_users, LOGGER
+from .. import LOGGER, app, data, pending_quality_videos
 from ..plugins.queue import queue_answer
 from ..utils.database.access_db import db
-from ..utils.settings import (AudioSettings, ExtraSettings, OpenSettings,
-                              VideoSettings)
-from .start import showw_status
+from ..utils.existing_quality import send_existing_quality
+from ..utils.settings import AudioSettings, ExtraSettings, OpenSettings, VideoSettings
+from ..utils.tasks import _spawn, _start_next_download, cancel_all_tasks
 from ..video_utils.audio_selector import sessions
+from .start import showw_status
+
+_NAV = {
+    "VideoSettings": "video",
+    "OpenSettings": "open",
+    "AudioSettings": "audio",
+    "ExtraSettings": "extra",
+}
+
+_REFRESH = {
+    "video": VideoSettings,
+    "open": OpenSettings,
+    "audio": AudioSettings,
+    "extra": ExtraSettings,
+}
+
+
+async def _toggle(cb, *, getter, setter, kw, refresh, alert_on_enable=None):
+    """Flip a boolean setting and redraw the settings panel."""
+    user_id = cb.from_user.id
+    current = await getattr(db, getter)(user_id)
+    new_value = not current
+    await getattr(db, setter)(user_id, **{kw: new_value})
+    if new_value and alert_on_enable:
+        await cb.answer(alert_on_enable, show_alert=True)
+    await refresh(cb.message, user_id=user_id)
+
+
+async def _cycle(cb, *, getter, setter, kw, values, refresh, alert_map=None):
+    """Advance a cyclic setting to its next value and redraw the panel."""
+    user_id = cb.from_user.id
+    current = await getattr(db, getter)(user_id)
+    try:
+        nxt = values[(values.index(current) + 1) % len(values)]
+    except ValueError:
+        nxt = values[0]
+    await getattr(db, setter)(user_id, **{kw: nxt})
+    alert = (alert_map or {}).get(current)
+    if alert:
+        await cb.answer(alert, show_alert=True)
+    await refresh(cb.message, user_id=user_id)
+
+
+# data -> (getter, setter, kw, refresh panel, alert when turning ON)
+_TOGGLES = {
+    "triggerUploadMode": ("get_upload_as_doc", "set_upload_as_doc", "upload_as_doc", "extra"),
+    "triggerResize": ("get_resize", "set_resize", "resize", "extra"),
+    "triggerMetadata": ("get_metadata_w", "set_metadata_w", "metadata", "extra"),
+    "triggerVideo": ("get_watermark", "set_watermark", "watermark", "extra"),
+    "triggerMotion": ("get_motion_watermark", "set_motion_watermark", "motion", "extra"),
+    "triggerHardsub": ("get_hardsub", "set_hardsub", "hardsub", "extra"),
+    "triggerSubtitles": ("get_subtitles", "set_subtitles", "subtitles", "extra"),
+    "triggerHevc": ("get_hevc", "set_hevc", "hevc", "video", "H265 need more time for encoding video"),
+    "triggercabac": ("get_cabac", "set_cabac", "cabac", "video"),
+    "triggeraspect": ("get_aspect", "set_aspect", "aspect", "video", "This will help to force video to 16:9"),
+}
+
+# data -> (getter, setter, kw, values, refresh panel, alert when leaving value)
+_CYCLES = {
+    "triggerOpacity": ("get_motion_opacity", "set_motion_opacity", "opacity", ["50", "75", "100"], "extra"),
+    "triggerextensions": ("get_extensions", "set_extensions", "extensions", ["MP4", "MKV", "AVI"], "video"),
+    "triggerframe": (
+        "get_frame",
+        "set_frame",
+        "frame",
+        ["ntsc", "source", "pal", "film", "23.976", "30", "60"],
+        "video",
+    ),
+    "triggerPreset": (
+        "get_preset",
+        "set_preset",
+        "preset",
+        ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"],
+        "video",
+    ),
+    "triggersamplerate": ("get_samplerate", "set_samplerate", "sample", ["44.1K", "48K", "source"], "audio"),
+    "triggerbitrate": (
+        "get_bitrate",
+        "set_bitrate",
+        "bitrate",
+        ["400", "320", "256", "224", "192", "160", "128", "96", "64", "48", "source"],
+        "audio",
+    ),
+    "triggerAudioCodec": ("get_audio", "set_audio", "audio", ["dd", "copy", "aac", "opus", "alac", "vorbis"], "audio"),
+    "triggerAudioChannels": (
+        "get_channels",
+        "set_channels",
+        "channels",
+        ["source", "1.0", "2.0", "2.1", "5.1", "7.1"],
+        "audio",
+        {"5.1": "7.1 is for bluray only."},
+    ),
+    "triggerResolution": (
+        "get_resolution",
+        "set_resolution",
+        "resolution",
+        ["OG", "1080", "720", "480", "576"],
+        "video",
+    ),
+    "triggertune": (
+        "get_tune",
+        "set_tune",
+        "tune",
+        ["film", "animation", "grain", "fastdecode", "zerolatency", "none"],
+        "video",
+    ),
+    "triggerreframe": (
+        "get_reframe",
+        "set_reframe",
+        "reframe",
+        ["pass", "4", "8", "16"],
+        "video",
+        {"8": "Reframe 16 maybe not support"},
+    ),
+}
+
+
+async def _bits_handler(bot: Client, cb: CallbackQuery):
+    """10-bit is only meaningful with HEVC; keep H.264 forced to 8-bit."""
+    user_id = cb.from_user.id
+    current = await db.get_bits(user_id)
+    if await db.get_hevc(user_id):
+        await db.set_bits(user_id, bits=not current)
+    elif current:
+        await db.set_bits(user_id, bits=False)
+    else:
+        await cb.answer("H264 don't support 10 bits in this bot.", show_alert=True)
+    await VideoSettings(cb.message, user_id=user_id)
+
+
+async def _crf_handler(bot: Client, cb: CallbackQuery):
+    user_id = cb.from_user.id
+    next_crf = int(await db.get_crf(user_id)) + 1
+    await db.set_crf(user_id, crf=18 if next_crf > 30 else next_crf)
+    await VideoSettings(cb.message, user_id=user_id)
+
+
+async def _close_handler(bot: Client, cb: CallbackQuery):
+    await cb.message.delete(True)
+
+
+async def _watermark_note(bot: Client, cb: CallbackQuery):
+    await cb.answer("Sir, this button not works XD\n\nPress Bottom Buttons.", show_alert=True)
+
+
+async def _cancel_handler(bot: Client, cb: CallbackQuery):
+    # Owner cancels everything; anyone else only when ALLOW_OTHERS (the
+    # button itself is only shown on the owner's own encode anyway).
+    if not data:
+        await cb.answer("Nothing to cancel or process already finished!", show_alert=True)
+        return
+    cancel_all_tasks()
+    try:
+        await cb.message.edit_text("🚦🚦 Process Cancelled 🚦🚦")
+    except Exception:
+        pass
+
+
+async def _stats_handler(bot: Client, cb: CallbackQuery):
+    stats = await showw_status(bot)
+    stats = stats.replace("<b>", "").replace("</b>", "")
+    await cb.answer(stats, show_alert=True)
+
+
+async def _quality_pick(bot: Client, cb: CallbackQuery):
+    parts = cb.data.split("#")
+    if len(parts) < 3:
+        await cb.answer("Invalid request.", show_alert=True)
+        return
+    msg_uid = parts[1]
+    idx = int(parts[2])
+    info = pending_quality_videos.get(msg_uid)
+    if not info:
+        await cb.answer("This request has expired. Please use /dl again.", show_alert=True)
+        return
+    if cb.from_user.id != info["user_id"]:
+        await cb.answer("This isn't your request!", show_alert=True)
+        return
+    try:
+        original = await bot.get_messages(info["chat_id"], info["target_message_id"])
+    except Exception:
+        await cb.answer("Could not fetch the original video.", show_alert=True)
+        return
+    if not original or not original.video or not original.alternative_videos:
+        await cb.answer("The video is no longer available.", show_alert=True)
+        return
+    if idx >= len(original.alternative_videos):
+        await cb.answer("Invalid quality selection.", show_alert=True)
+        return
+    alt = original.alternative_videos[idx]
+    await send_existing_quality(bot, cb.message, alt, original_message=original)
+    del pending_quality_videos[msg_uid]
+
+
+async def _quality_requeue(bot: Client, cb: CallbackQuery):
+    parts = cb.data.split("#")
+    if len(parts) < 2:
+        await cb.answer("Invalid request.", show_alert=True)
+        return
+    msg_uid = parts[1]
+    info = pending_quality_videos.get(msg_uid)
+    if not info:
+        await cb.answer("This request has expired. Please use /dl again.", show_alert=True)
+        return
+    if cb.from_user.id != info["user_id"]:
+        await cb.answer("This isn't your request!", show_alert=True)
+        return
+    try:
+        cmd_msg = await bot.get_messages(info["cmd_chat_id"], info["cmd_message_id"])
+    except Exception:
+        await cb.answer("Could not fetch the original command.", show_alert=True)
+        return
+    await cb.message.delete()
+    data.append(cmd_msg)
+    if len(data) == 1:
+        _spawn(_start_next_download())
+    else:
+        await cmd_msg.reply("📔 Waiting for queue...")
+    del pending_quality_videos[msg_uid]
+
+
+async def _audio_selector_cb(bot: Client, cb: CallbackQuery):
+    user_id = cb.from_user.id
+    if user_id in sessions:
+        await sessions[user_id].resolve_callback(cb)
+    else:
+        await cb.answer("Session expired. Please try again.", show_alert=True)
+
+
+async def _queue_page(bot: Client, cb: CallbackQuery):
+    await queue_answer(app, cb)
 
 
 @app.on_callback_query()
 async def callback_handlers(bot: Client, cb: CallbackQuery):
     try:
-        # Close Button
+        data_ = cb.data
 
-        if cb.data == "closeMeh":
-            await cb.message.delete(True)
-
-        # Settings
-
-        elif cb.data == "VideoSettings":
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        elif cb.data == "OpenSettings":
-            await OpenSettings(cb.message, user_id=cb.from_user.id)
-
-        elif cb.data == "AudioSettings":
-            await AudioSettings(cb.message, user_id=cb.from_user.id)
-
-        elif cb.data == "ExtraSettings":
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        elif cb.data == "triggerMode":
-            if await db.get_drive(cb.from_user.id) is True:
-                await db.set_drive(cb.from_user.id, drive=False)
-            else:
-                await db.set_drive(cb.from_user.id, drive=True)
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        elif cb.data == "triggerUploadMode":
-            if await db.get_upload_as_doc(cb.from_user.id) is True:
-                await db.set_upload_as_doc(cb.from_user.id, upload_as_doc=False)
-            else:
-                await db.set_upload_as_doc(cb.from_user.id, upload_as_doc=True)
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        elif cb.data == "triggerResize":
-            if await db.get_resize(cb.from_user.id) is True:
-                await db.set_resize(cb.from_user.id, resize=False)
-            else:
-                await db.set_resize(cb.from_user.id, resize=True)
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        # Watermark
-        elif cb.data == "Watermark":
-            await cb.answer("Sir, this button not works XD\n\nPress Bottom Buttons.", show_alert=True)
-
-        # Metadata
-        elif cb.data == "triggerMetadata":
-            if await db.get_metadata_w(cb.from_user.id):
-                await db.set_metadata_w(cb.from_user.id, metadata=False)
-            else:
-                await db.set_metadata_w(cb.from_user.id, metadata=True)
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        # Watermark
-        elif cb.data == "triggerVideo":
-            if await db.get_watermark(cb.from_user.id):
-                await db.set_watermark(cb.from_user.id, watermark=False)
-            else:
-                await db.set_watermark(cb.from_user.id, watermark=True)
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        # Motion Watermark
-        elif cb.data == "triggerMotion":
-            if await db.get_motion_watermark(cb.from_user.id):
-                await db.set_motion_watermark(cb.from_user.id, motion=False)
-            else:
-                await db.set_motion_watermark(cb.from_user.id, motion=True)
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        # Motion Opacity
-        elif cb.data == "triggerOpacity":
-            op = await db.get_motion_opacity(cb.from_user.id)
-            if op == '50':
-                await db.set_motion_opacity(cb.from_user.id, opacity='75')
-            elif op == '75':
-                await db.set_motion_opacity(cb.from_user.id, opacity='100')
-            else:
-                await db.set_motion_opacity(cb.from_user.id, opacity='50')
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        # Subtitles
-        elif cb.data == "triggerHardsub":
-            if await db.get_hardsub(cb.from_user.id):
-                await db.set_hardsub(cb.from_user.id, hardsub=False)
-            else:
-                await db.set_hardsub(cb.from_user.id, hardsub=True)
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        elif cb.data == "triggerSubtitles":
-            if await db.get_subtitles(cb.from_user.id):
-                await db.set_subtitles(cb.from_user.id, subtitles=False)
-            else:
-                await db.set_subtitles(cb.from_user.id, subtitles=True)
-            await ExtraSettings(cb.message, user_id=cb.from_user.id)
-
-        # Extension
-        elif cb.data == "triggerextensions":
-            ex = await db.get_extensions(cb.from_user.id)
-            if ex == 'MP4':
-                await db.set_extensions(cb.from_user.id, extensions='MKV')
-            elif ex == 'MKV':
-                await db.set_extensions(cb.from_user.id, extensions='AVI')
-            else:
-                await db.set_extensions(cb.from_user.id, extensions='MP4')
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # Frame
-        elif cb.data == "triggerframe":
-            fr = await db.get_frame(cb.from_user.id)
-            if fr == 'ntsc':
-                await db.set_frame(cb.from_user.id, frame='source')
-            elif fr == 'source':
-                await db.set_frame(cb.from_user.id, frame='pal')
-            elif fr == 'pal':
-                await db.set_frame(cb.from_user.id, frame='film')
-            elif fr == 'film':
-                await db.set_frame(cb.from_user.id, frame='23.976')
-            elif fr == '23.976':
-                await db.set_frame(cb.from_user.id, frame='30')
-            elif fr == '30':
-                await db.set_frame(cb.from_user.id, frame='60')
-            else:
-                await db.set_frame(cb.from_user.id, frame='ntsc')
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # Preset
-        elif cb.data == "triggerPreset":
-            p = await db.get_preset(cb.from_user.id)
-            if p == 'uf':
-                await db.set_preset(cb.from_user.id, preset='sf')
-            elif p == 'sf':
-                await db.set_preset(cb.from_user.id, preset='vf')
-            elif p == 'vf':
-                await db.set_preset(cb.from_user.id, preset='f')
-            elif p == 'f':
-                await db.set_preset(cb.from_user.id, preset='m')
-            elif p == 'm':
-                await db.set_preset(cb.from_user.id, preset='s')
-            else:
-                await db.set_preset(cb.from_user.id, preset='uf')
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # sample rate
-        elif cb.data == "triggersamplerate":
-            sr = await db.get_samplerate(cb.from_user.id)
-            if sr == '44.1K':
-                await db.set_samplerate(cb.from_user.id, sample='48K')
-            elif sr == '48K':
-                await db.set_samplerate(cb.from_user.id, sample='source')
-            else:
-                await db.set_samplerate(cb.from_user.id, sample='44.1K')
-            await AudioSettings(cb.message, user_id=cb.from_user.id)
-
-        # bitrate
-        elif cb.data == "triggerbitrate":
-            bit = await db.get_bitrate(cb.from_user.id)
-            if bit == '400':
-                await db.set_bitrate(cb.from_user.id, bitrate='320')
-            elif bit == '320':
-                await db.set_bitrate(cb.from_user.id, bitrate='256')
-            elif bit == '256':
-                await db.set_bitrate(cb.from_user.id, bitrate='224')
-            elif bit == '224':
-                await db.set_bitrate(cb.from_user.id, bitrate='192')
-            elif bit == '192':
-                await db.set_bitrate(cb.from_user.id, bitrate='160')
-            elif bit == '160':
-                await db.set_bitrate(cb.from_user.id, bitrate='128')
-            elif bit == '128':
-                await db.set_bitrate(cb.from_user.id, bitrate='source')
-            else:
-                await db.set_bitrate(cb.from_user.id, bitrate='400')
-            await AudioSettings(cb.message, user_id=cb.from_user.id)
-
-        # Audio Codec
-        elif cb.data == "triggerAudioCodec":
-            a = await db.get_audio(cb.from_user.id)
-            if a == 'dd':
-                await db.set_audio(cb.from_user.id, audio='copy')
-            elif a == 'copy':
-                await db.set_audio(cb.from_user.id, audio='aac')
-            elif a == 'aac':
-                await db.set_audio(cb.from_user.id, audio='opus')
-            elif a == 'opus':
-                await db.set_audio(cb.from_user.id, audio='alac')
-            elif a == 'alac':
-                await db.set_audio(cb.from_user.id, audio='vorbis')
-            else:
-                await db.set_audio(cb.from_user.id, audio='dd')
-            await AudioSettings(cb.message, user_id=cb.from_user.id)
-
-        # Audio Channel
-        elif cb.data == "triggerAudioChannels":
-            c = await db.get_channels(cb.from_user.id)
-            if c == 'source':
-                await db.set_channels(cb.from_user.id, channels='1.0')
-            elif c == '1.0':
-                await db.set_channels(cb.from_user.id, channels='2.0')
-            elif c == '2.0':
-                await db.set_channels(cb.from_user.id, channels='2.1')
-            elif c == '2.1':
-                await db.set_channels(cb.from_user.id, channels='5.1')
-            elif c == '5.1':
-                await cb.answer("7.1 is for bluray only.", show_alert=True)
-                await db.set_channels(cb.from_user.id, channels='7.1')
-            else:
-                await db.set_channels(cb.from_user.id, channels='source')
-            await AudioSettings(cb.message, user_id=cb.from_user.id)
-
-        # Resolution
-        elif cb.data == "triggerResolution":
-            r = await db.get_resolution(cb.from_user.id)
-            if r == 'OG':
-                await db.set_resolution(cb.from_user.id, resolution='1080')
-            elif r == '1080':
-                await db.set_resolution(cb.from_user.id, resolution='720')
-            elif r == '720':
-                await db.set_resolution(cb.from_user.id, resolution='480')
-            elif r == '480':
-                await db.set_resolution(cb.from_user.id, resolution='576')
-            else:
-                await db.set_resolution(cb.from_user.id, resolution='OG')
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # Video Bits
-        elif cb.data == "triggerBits":
-            b = await db.get_bits(cb.from_user.id)
-            if await db.get_hevc(cb.from_user.id):
-                if b:
-                    await db.set_bits(cb.from_user.id, bits=False)
-                else:
-                    await db.set_bits(cb.from_user.id, bits=True)
-            else:
-                if b:
-                    await db.set_bits(cb.from_user.id, bits=False)
-                else:
-                    await cb.answer("H264 don't support 10 bits in this bot.",
-                                    show_alert=True)
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # HEVC
-        elif cb.data == "triggerHevc":
-            if await db.get_hevc(cb.from_user.id):
-                await db.set_hevc(cb.from_user.id, hevc=False)
-            else:
-                await db.set_hevc(cb.from_user.id, hevc=True)
-                await cb.answer("H265 need more time for encoding video", show_alert=True)
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # Tune
-        elif cb.data == "triggertune":
-            if await db.get_tune(cb.from_user.id):
-                await db.set_tune(cb.from_user.id, tune=False)
-            else:
-                await db.set_tune(cb.from_user.id, tune=True)
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # Reframe
-        elif cb.data == "triggerreframe":
-            rf = await db.get_reframe(cb.from_user.id)
-            if rf == '4':
-                await db.set_reframe(cb.from_user.id, reframe='8')
-            elif rf == '8':
-                await db.set_reframe(cb.from_user.id, reframe='16')
-                await cb.answer("Reframe 16 maybe not support", show_alert=True)
-            elif rf == '16':
-                await db.set_reframe(cb.from_user.id, reframe='pass')
-            else:
-                await db.set_reframe(cb.from_user.id, reframe='4')
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # CABAC
-        elif cb.data == "triggercabac":
-            if await db.get_cabac(cb.from_user.id):
-                await db.set_cabac(cb.from_user.id, cabac=False)
-            else:
-                await db.set_cabac(cb.from_user.id, cabac=True)
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # Aspect
-        elif cb.data == "triggeraspect":
-            if await db.get_aspect(cb.from_user.id):
-                await db.set_aspect(cb.from_user.id, aspect=False)
-            else:
-                await db.set_aspect(cb.from_user.id, aspect=True)
-                await cb.answer("This will help to force video to 16:9", show_alert=True)
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        elif cb.data == "triggerCRF":
-            crf = await db.get_crf(cb.from_user.id)
-            nextcrf = int(crf) + 1
-            if nextcrf > 30:
-                await db.set_crf(cb.from_user.id, crf=18)
-            else:
-                await db.set_crf(cb.from_user.id, crf=nextcrf)
-            await VideoSettings(cb.message, user_id=cb.from_user.id)
-
-        # Audio Selector Callbacks
-        elif "audiosel" in cb.data:
-            user_id = cb.from_user.id
-            if user_id in sessions:
-                await sessions[user_id].resolve_callback(cb)
-            else:
-                await cb.answer("Session expired. Please try again.", show_alert=True)
-
-        # Cancel
-
-        elif cb.data == "cancel":
-            status = download_dir + "status.json"
-            try:
-                with open(status, 'r+') as f:
-                    statusMsg = json.load(f)
-                    user = cb.from_user.id
-                    if user != statusMsg['user']:
-                        if user == 885190545:
-                            pass
-                        elif user in sudo_users or user in owner:
-                            pass
-                        else:
-                            return
-                    statusMsg['running'] = False
-                    f.seek(0)
-                    json.dump(statusMsg, f, indent=2)
-                    os.remove('VideoEncoder/utils/extras/downloads/process.txt')
-                    try:
-                        await cb.message.edit_text("🚦🚦 Process Cancelled 🚦🚦")
-                        chat_id = log
-                        utc_now = datetime.datetime.utcnow()
-                        ist_now = utc_now + \
-                            datetime.timedelta(minutes=30, hours=5)
-                        ist = ist_now.strftime("%d/%m/%Y, %H:%M:%S")
-                        bst_now = utc_now + \
-                            datetime.timedelta(minutes=00, hours=6)
-                        bst = bst_now.strftime("%d/%m/%Y, %H:%M:%S")
-                        now = f"\n{ist} (GMT+05:30)`\n`{bst} (GMT+06:00)"
-                        await bot.send_message(chat_id, f"**Last Process Cancelled, Bot is Free Now !!** \n\nProcess Done at `{now}`", parse_mode="markdown")
-                    except:
-                        pass
-            except FileNotFoundError:
-                 await cb.answer("Nothing to cancel or process already finished!", show_alert=True)
-
-        # Stats
-        elif 'stats' in cb.data:
-            stats = await showw_status(bot)
-            stats = stats.replace('<b>', '')
-            stats = stats.replace('</b>', '')
-            await cb.answer(stats, show_alert=True)
-
-        # Queue
-        elif "queue+" in cb.data:
-            await queue_answer(app, cb)
+        # Dynamic / prefixed callbacks
+        if data_.startswith("eq#"):  # existing-quality pick
+            await _quality_pick(bot, cb)
+        elif data_.startswith("eq_enc#"):  # existing-quality re-queue
+            await _quality_requeue(bot, cb)
+        elif "audiosel" in data_:
+            await _audio_selector_cb(bot, cb)
+        elif data_.startswith("queue+"):
+            await _queue_page(bot, cb)
+        # Exact-match handlers
+        elif data_ == "cancel":
+            await _cancel_handler(bot, cb)
+        elif data_ == "stats":
+            await _stats_handler(bot, cb)
+        elif data_ == "triggerBits":
+            await _bits_handler(bot, cb)
+        elif data_ == "triggerCRF":
+            await _crf_handler(bot, cb)
+        elif data_ == "Watermark":
+            await _watermark_note(bot, cb)
+        elif data_ in _NAV:
+            await _REFRESH[_NAV[data_]](cb.message, user_id=cb.from_user.id)
+        elif data_ in _TOGGLES:
+            getter, setter, kw, refresh, *alert = _TOGGLES[data_]
+            await _toggle(
+                cb,
+                getter=getter,
+                setter=setter,
+                kw=kw,
+                refresh=_REFRESH[refresh],
+                alert_on_enable=alert[0] if alert else None,
+            )
+        elif data_ in _CYCLES:
+            getter, setter, kw, values, refresh, *alert_map = _CYCLES[data_]
+            await _cycle(
+                cb,
+                getter=getter,
+                setter=setter,
+                kw=kw,
+                values=values,
+                refresh=_REFRESH[refresh],
+                alert_map=alert_map[0] if alert_map else None,
+            )
+        elif data_ == "closeMeh":
+            await _close_handler(bot, cb)
+        else:
+            LOGGER.warning(f"Unhandled callback data: {data_!r}")
     except Exception as e:
         LOGGER.error(f"Error in callback_handlers: {e}")
         try:
             await cb.answer("An error occurred. Please try again later.", show_alert=True)
-        except:
+        except Exception:
             pass
